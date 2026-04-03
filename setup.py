@@ -20,7 +20,7 @@ setup(
                 "cuda_ext/fused_conv_relu_pool.cu",
             ],
             extra_compile_args={
-                "cxx": ["/O2"],
+                "cxx": ["/O2"] if os.name == "nt" else ["-O3"],
                 "nvcc": ["-O3", "--use_fast_math"],
             },
         )
