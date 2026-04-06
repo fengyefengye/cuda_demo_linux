@@ -11,6 +11,9 @@ import torch.nn.functional as F
 from bench import cuda_ops
 
 
+SUPPORTED_FUSED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
+
+
 class LeNetEager(nn.Module):
     def __init__(self, num_classes: int = 10):
         super().__init__()
@@ -64,7 +67,10 @@ class LeNetFused(nn.Module):
         build_if_missing: bool = False,
         fuse_second_block: bool = False,
     ) -> "LeNetFused":
-        fused = LeNetFused(num_classes=eager_model.fc3.out_features)
+        fused = LeNetFused(num_classes=eager_model.fc3.out_features).to(
+            device=eager_model.conv1.weight.device,
+            dtype=eager_model.conv1.weight.dtype,
+        )
         if eager_model.conv1.bias is None:
             raise ValueError("LeNetEager conv1 is expected to have bias")
         with torch.no_grad():
@@ -91,9 +97,11 @@ class LeNetFused(nn.Module):
         use_fused = (
             self._use_extension
             and x.is_cuda
-            and x.dtype == torch.float32
+            and x.dtype in SUPPORTED_FUSED_DTYPES
             and self.conv1_weight.is_cuda
             and self.conv1_bias.is_cuda
+            and self.conv1_weight.dtype == x.dtype
+            and self.conv1_bias.dtype == x.dtype
         )
 
         if use_fused:
@@ -111,6 +119,42 @@ class LeNetFused(nn.Module):
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
         return self.fc3(x)
+
+
+class AutoSelectModule(nn.Module):
+    """Dispatches to fused/compile/eager based on batch size and policy."""
+
+    def __init__(
+        self,
+        eager_module: nn.Module,
+        compile_module: nn.Module,
+        fused_module: nn.Module,
+        fused_max_batch: int = 64,
+        prefer_compile: bool = True,
+    ):
+        super().__init__()
+        self.eager_module = eager_module
+        self.compile_module = compile_module
+        self.fused_module = fused_module
+        self.fused_max_batch = fused_max_batch
+        self.prefer_compile = prefer_compile
+        self.last_mode = "eager"
+
+    def _select_mode(self, x: torch.Tensor) -> str:
+        if x.is_cuda and x.dtype in SUPPORTED_FUSED_DTYPES and int(x.size(0)) <= self.fused_max_batch:
+            return "fused"
+        if self.prefer_compile:
+            return "compile"
+        return "eager"
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        selected = self._select_mode(x)
+        self.last_mode = selected
+        if selected == "fused":
+            return self.fused_module(x)
+        if selected == "compile":
+            return self.compile_module(x)
+        return self.eager_module(x)
 
 
 class CUDAGraphModule(nn.Module):
@@ -165,18 +209,22 @@ class CUDAGraphModule(nn.Module):
 
 def build_model_variants(
     device: torch.device,
+    dtype: torch.dtype = torch.float32,
     enable_compile: bool = True,
     compile_backend: Optional[str] = None,
     compile_mode: Optional[str] = "default",
     try_load_extension: bool = True,
     build_extension_if_missing: bool = False,
     fuse_second_block: bool = False,
+    enable_auto_mode: bool = False,
+    auto_fused_max_batch: int = 64,
+    auto_prefer_compile: bool = True,
     enable_cudagraph: bool = False,
     cudagraph_warmup: int = 3,
 ) -> Tuple[Dict[str, nn.Module], Dict[str, Optional[str]]]:
-    eager = LeNetEager().to(device).eval()
+    eager = LeNetEager().to(device=device, dtype=dtype).eval()
 
-    compiled_source = LeNetEager().to(device).eval()
+    compiled_source = LeNetEager().to(device=device, dtype=dtype).eval()
     compiled_source.load_state_dict(eager.state_dict())
 
     compile_model: nn.Module = compiled_source
@@ -217,7 +265,7 @@ def build_model_variants(
         try_load_extension=try_load_extension,
         build_if_missing=build_extension_if_missing,
         fuse_second_block=fuse_second_block,
-    ).to(device).eval()
+    ).to(device=device, dtype=dtype).eval()
 
     ext_status = cuda_ops.extension_status()
 
@@ -226,6 +274,18 @@ def build_model_variants(
         "compile": compile_model,
         "fused": fused,
     }
+
+    auto_enabled = False
+    if enable_auto_mode:
+        auto_model = AutoSelectModule(
+            eager_module=eager,
+            compile_module=compile_model,
+            fused_module=fused,
+            fused_max_batch=auto_fused_max_batch,
+            prefer_compile=auto_prefer_compile,
+        ).to(device=device).eval()
+        models["auto"] = auto_model
+        auto_enabled = True
 
     cudagraph_enabled = False
     if enable_cudagraph and device.type == "cuda":
@@ -236,6 +296,7 @@ def build_model_variants(
         cudagraph_enabled = True
 
     info = {
+        "dtype": str(dtype),
         "compile_enabled": str(compile_enabled),
         "compile_backend_used": compile_backend_used,
         "compile_error": compile_error,
@@ -243,6 +304,9 @@ def build_model_variants(
         "fused_extension_import_error": ext_status.get("import_error"),
         "fused_extension_build_error": ext_status.get("build_error"),
         "fused_second_block": str(fuse_second_block),
+        "auto_mode_enabled": str(auto_enabled),
+        "auto_fused_max_batch": str(auto_fused_max_batch),
+        "auto_prefer_compile": str(auto_prefer_compile),
         "cudagraph_enabled": str(cudagraph_enabled),
         "cudagraph_warmup": str(cudagraph_warmup),
     }

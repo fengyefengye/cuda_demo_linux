@@ -110,6 +110,8 @@ def _benchmark_model(
 def _correctness_report(
     models: Dict[str, torch.nn.Module],
     input_tensor: torch.Tensor,
+    abs_tol: float,
+    rel_tol: float,
 ) -> Dict[str, Dict[str, float]]:
     with torch.no_grad():
         reference = models["eager"](input_tensor)
@@ -125,10 +127,19 @@ def _correctness_report(
         report[name] = {
             "max_abs_err": abs_err,
             "relative_err": rel_err,
-            "within_threshold": float(abs_err <= ABS_ERR_TOL and rel_err <= REL_ERR_TOL),
+            "within_threshold": float(abs_err <= abs_tol and rel_err <= rel_tol),
+            "abs_tol": abs_tol,
+            "rel_tol": rel_tol,
         }
 
     return report
+
+
+def _correctness_tolerances(dtype: torch.dtype) -> tuple[float, float]:
+    if dtype in {torch.float16, torch.bfloat16}:
+        # Reduced-precision paths should use looser but still meaningful tolerances.
+        return max(ABS_ERR_TOL, 5e-4), max(REL_ERR_TOL, 5e-3)
+    return ABS_ERR_TOL, REL_ERR_TOL
 
 
 def _select_modes(all_modes: Iterable[str], requested: str) -> List[str]:
@@ -209,6 +220,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--build-extension-if-missing", action="store_true")
     parser.add_argument("--no-try-load-extension", action="store_true")
 
+    parser.add_argument("--enable-auto-mode", action="store_true", help="add auto mode that switches backend by batch")
+    parser.add_argument(
+        "--auto-fused-max-batch",
+        type=int,
+        default=64,
+        help="auto mode: use fused when batch <= this threshold",
+    )
+    parser.add_argument(
+        "--auto-prefer-eager",
+        action="store_true",
+        help="auto mode: prefer eager instead of compile for large batch",
+    )
+
     return parser.parse_args()
 
 
@@ -222,12 +246,16 @@ def main() -> int:
 
     models, build_info = build_model_variants(
         device=device,
+        dtype=dtype,
         enable_compile=True,
         compile_backend=args.compile_backend or None,
         compile_mode=args.compile_mode or None,
         try_load_extension=not args.no_try_load_extension,
         build_extension_if_missing=args.build_extension_if_missing,
         fuse_second_block=args.fuse_second_block,
+        enable_auto_mode=args.enable_auto_mode,
+        auto_fused_max_batch=args.auto_fused_max_batch,
+        auto_prefer_compile=not args.auto_prefer_eager,
         enable_cudagraph=args.enable_cudagraph,
         cudagraph_warmup=args.cudagraph_warmup,
     )
@@ -235,9 +263,10 @@ def main() -> int:
     selected_modes = _select_modes(models.keys(), args.modes)
 
     correctness_input = torch.randn(8, *DEFAULT_INPUT_SHAPE, device=device, dtype=dtype)
+    abs_tol, rel_tol = _correctness_tolerances(dtype)
     correctness = {}
     if not args.skip_correctness:
-        correctness = _correctness_report(models, correctness_input)
+        correctness = _correctness_report(models, correctness_input, abs_tol=abs_tol, rel_tol=rel_tol)
 
     benchmark_data: Dict[str, Dict[str, Dict[str, float]]] = {}
 

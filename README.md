@@ -7,6 +7,12 @@
 3. 自定义 CUDA 融合算子模式（融合第一块：Conv + ReLU + Pool）
 4. CUDA Graph 重放模式（`*_graph`），用于减少 launch / 调度开销
 
+本版本包含一次大升级：
+
+* fused 扩展支持 `float32/float16/bfloat16`
+* benchmark 支持 `--enable-auto-mode` 自动按 batch 选择后端
+* 模型构建流程支持 dtype 贯穿（输入与权重对齐）
+
 项目目标是通过**可复现的基准测试**，清晰展示：
 
 * kernel launch 开销
@@ -94,6 +100,18 @@ $env:ALLOW_CUDA_MISMATCH='1'; python setup.py build_ext --inplace
 
 ```powershell
 python -m bench.benchmark --device cuda --batch-sizes 1,32,128 --warmup 20 --iters 100
+```
+
+使用混合精度（示例：FP16）：
+
+```powershell
+python -m bench.benchmark --device cuda --dtype fp16 --batch-sizes 1,32,128 --warmup 20 --iters 100
+```
+
+使用自动模式（小 batch 优先 fused，大 batch 优先 compile）：
+
+```powershell
+python -m bench.benchmark --device cuda --batch-sizes 1,32,128,256,1024 --enable-auto-mode --auto-fused-max-batch 64 --warmup 20 --iters 100
 ```
 
 ---

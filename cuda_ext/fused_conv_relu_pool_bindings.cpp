@@ -6,11 +6,14 @@ namespace {
 
 #define CHECK_CUDA(x) TORCH_CHECK(x.is_cuda(), #x " must be a CUDA tensor")
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
-#define CHECK_FLOAT(x) TORCH_CHECK(x.scalar_type() == at::kFloat, #x " must be float32")
+#define CHECK_DTYPE(x)                                                                                                  \
+  TORCH_CHECK(                                                                                                          \
+      x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,             \
+      #x " must be one of float32/float16/bfloat16")
 #define CHECK_INPUT(x) \
   CHECK_CUDA(x);       \
   CHECK_CONTIGUOUS(x); \
-  CHECK_FLOAT(x)
+  CHECK_DTYPE(x)
 
 }  // namespace
 
@@ -26,6 +29,9 @@ torch::Tensor fused_conv_relu_pool_forward(
   CHECK_INPUT(input);
   CHECK_INPUT(weight);
   CHECK_INPUT(bias);
+
+  TORCH_CHECK(input.scalar_type() == weight.scalar_type(), "input and weight dtype mismatch");
+  TORCH_CHECK(input.scalar_type() == bias.scalar_type(), "input and bias dtype mismatch");
 
   TORCH_CHECK(input.dim() == 4, "input must be 4D NCHW tensor");
   TORCH_CHECK(weight.dim() == 4, "weight must be 4D OIHW tensor");

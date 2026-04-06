@@ -5,7 +5,7 @@ BENCH_ARGS ?= --device cuda --batch-sizes 1 --warmup 1 --iters 3 --enable-cudagr
 BUILD_EXTENSION ?= 1
 SKIP_TESTS ?= 0
 
-.PHONY: help install env-check build-ext bench test run
+.PHONY: help install env-check build-ext bench plot test run
 
 help:
 	@echo "Targets:"
@@ -13,6 +13,7 @@ help:
 	@echo "  make env-check    Run benchmark environment checks"
 	@echo "  make build-ext    Build CUDA extension in place"
 	@echo "  make bench        Run benchmark with BENCH_ARGS"
+	@echo "  make plot         Generate benchmark bar chart from results/summary.json"
 	@echo "  make test         Run pytest"
 	@echo "  make run          End-to-end run via run_wsl_end_to_end.sh"
 	@echo "Variables:"
@@ -32,6 +33,9 @@ build-ext:
 
 bench:
 	$(PYTHON_BIN) -m bench.benchmark $(BENCH_ARGS)
+
+plot:
+	$(PYTHON_BIN) -m bench.plot_comparison --input results/summary.json --output results/latency_throughput_comparison_1_1024.png --analysis-md results/bar_analysis.md
 
 test:
 	$(PYTHON_BIN) -m pytest -q

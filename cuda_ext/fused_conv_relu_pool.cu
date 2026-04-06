@@ -1,5 +1,6 @@
 #include <torch/extension.h>
 
+#include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda.h>
@@ -7,11 +8,12 @@
 
 namespace {
 
+template <typename scalar_t>
 __global__ void fused_conv_relu_pool_forward_kernel(
-    const float* __restrict__ input,
-    const float* __restrict__ weight,
-    const float* __restrict__ bias,
-    float* __restrict__ output,
+  const scalar_t* __restrict__ input,
+  const scalar_t* __restrict__ weight,
+  const scalar_t* __restrict__ bias,
+  scalar_t* __restrict__ output,
     int n,
     int c,
     int h,
@@ -45,7 +47,7 @@ __global__ void fused_conv_relu_pool_forward_kernel(
       const int conv_y = conv_y_base + py;
       const int conv_x = conv_x_base + px;
 
-      float acc = bias[oc];
+      float acc = static_cast<float>(bias[oc]);
       for (int ic = 0; ic < c; ++ic) {
         for (int ky = 0; ky < kh; ++ky) {
           const int in_y = conv_y + ky;
@@ -53,7 +55,7 @@ __global__ void fused_conv_relu_pool_forward_kernel(
             const int in_x = conv_x + kx;
             const int input_offset = ((ni * c + ic) * h + in_y) * w + in_x;
             const int weight_offset = ((oc * c + ic) * kh + ky) * kw + kx;
-            acc += input[input_offset] * weight[weight_offset];
+            acc += static_cast<float>(input[input_offset]) * static_cast<float>(weight[weight_offset]);
           }
         }
       }
@@ -67,7 +69,7 @@ __global__ void fused_conv_relu_pool_forward_kernel(
     }
   }
 
-  output[idx] = max_value;
+  output[idx] = static_cast<scalar_t>(max_value);
 }
 
 }  // namespace
@@ -98,20 +100,28 @@ torch::Tensor fused_conv_relu_pool_forward_cuda(
   const int blocks = (total + threads - 1) / threads;
 
   auto stream = at::cuda::getDefaultCUDAStream();
-  fused_conv_relu_pool_forward_kernel<<<blocks, threads, 0, stream>>>(
-      input.data_ptr<float>(),
-      weight.data_ptr<float>(),
-      bias.data_ptr<float>(),
-      output.data_ptr<float>(),
-      n,
-      c,
-      h,
-      w,
-      out_channels,
-      kh,
-      kw,
-      out_h,
-      out_w);
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf,
+      at::kBFloat16,
+      input.scalar_type(),
+      "fused_conv_relu_pool_forward_cuda",
+      [&] {
+        fused_conv_relu_pool_forward_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
+            input.data_ptr<scalar_t>(),
+            weight.data_ptr<scalar_t>(),
+            bias.data_ptr<scalar_t>(),
+            output.data_ptr<scalar_t>(),
+            n,
+            c,
+            h,
+            w,
+            out_channels,
+            kh,
+            kw,
+            out_h,
+            out_w);
+      });
 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;
